@@ -1911,7 +1911,14 @@ async def event_book(callback: CallbackQuery):
                     (event_id,callback.from_user.id,callback.from_user.username,callback.from_user.first_name))
     await callback.message.answer(f"✅ Ты записан на мероприятие «{escape(event[0])}»! Подробности выше.")
     try:
-        await callback.bot.send_message(int(ADMIN_CHAT_ID), f"🍵 Новая запись на мероприятие\n{escape(event[0])}\nУчастник: {escape(callback.from_user.full_name or '')}\nID: <code>{callback.from_user.id}</code>", parse_mode="HTML")
+        first_name = escape(callback.from_user.first_name or "Имя не указано")
+        username = callback.from_user.username
+        username_line = f"\nКонтакт: <a href=\"https://t.me/{escape(username)}\">@{escape(username)}</a>" if username else "\nКонтакт: username не указан"
+        await callback.bot.send_message(
+            int(ADMIN_CHAT_ID),
+            f"🍵 Новая запись на мероприятие\n{escape(event[0])}\nИмя: {first_name}{username_line}\nID: <code>{callback.from_user.id}</code>",
+            parse_mode="HTML",
+        )
     except Exception:
         logging.exception("Не удалось уведомить администратора о записи")
     await callback.answer("Запись подтверждена")
