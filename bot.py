@@ -1624,14 +1624,42 @@ async def admin_client(message: Message):
         return
     username, first_name, spent, personal, bonus = user
     info = loyalty_info(user_id)
-    username_text = f"@{escape(username)}" if username else "не указан"
+    username_text = f'<a href="https://t.me/{escape(username)}">@{escape(username)}</a>' if username else "не указан"
     await message.answer(
         f"👤 <b>Клиент</b>\nИмя: {escape(first_name or '—')}\nTelegram: {username_text}\nID: <code>{user_id}</code>\n"
         f"Заказов: {orders_count}\nВыполненные покупки: {spent} ₽\nУровень: {escape(info['level'])}\n"
         f"Скидка по уровню: {info['level_discount']}%\nПерсональная скидка: {personal}%\nБонусы: {bonus} ₽\n\n"
-        f"Назначить скидку: <code>/discount {user_id} 15</code>\nСнять персональную скидку: <code>/discount {user_id} 0</code>",
+        f"Назначить скидку: <code>/discount {user_id} 15</code>\nСнять персональную скидку: <code>/discount {user_id} 0</code>\n"
+        f"Написать через бота: <code>/message {user_id} Привет!</code>",
         parse_mode="HTML",
     )
+
+@dp.message(Command("message"))
+async def admin_message_user(message: Message):
+    """Send a private bot message to a known customer by Telegram ID."""
+    if not message.from_user or message.from_user.id != int(ADMIN_CHAT_ID or 0):
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        await message.answer("Использование: /message TELEGRAM_ID текст сообщения")
+        return
+    user_id = int(parts[1])
+    text_to_send = parts[2].strip()
+    if not text_to_send:
+        await message.answer("Напиши текст сообщения после ID.")
+        return
+    with db_connect() as con:
+        exists = con.execute("SELECT 1 FROM users WHERE user_id=?", (user_id,)).fetchone()
+    if not exists:
+        await message.answer("Этого пользователя нет в базе. Он ещё не запускал бота через /start.")
+        return
+    try:
+        await message.bot.send_message(user_id, text_to_send)
+        await message.answer("✅ Сообщение отправлено через бота.")
+    except Exception as exc:
+        logging.exception("Не удалось отправить личное сообщение user_id=%s", user_id)
+        await message.answer("Не удалось доставить сообщение. Возможно, пользователь заблокировал бота или ещё не запускал его.")
+
 
 @dp.message(Command("discount"))
 async def admin_discount(message: Message):
