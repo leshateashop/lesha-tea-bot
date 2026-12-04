@@ -18,7 +18,19 @@ BASE_DIR = Path(__file__).resolve().parent
 # На Railway база должна лежать на подключённом Volume, смонтированном в /data.
 # Переменная DB_PATH может переопределить путь; локальный fallback оставлен для разработки.
 DB_PATH = os.getenv("DB_PATH", "/data/tea_shop.db")
-CATALOG_PATH = os.getenv("CATALOG_PATH", "/data/catalog.csv")
+# Если Volume ещё не подключён или каталог в нём отсутствует,
+# используем catalog.csv рядом с bot.py (как в предыдущей версии).
+CATALOG_PATH = os.getenv("CATALOG_PATH", str(BASE_DIR / "catalog.csv"))
+
+def catalog_file_path():
+    configured = Path(CATALOG_PATH)
+    if configured.exists():
+        return configured
+    fallback = BASE_DIR / "catalog.csv"
+    if fallback.exists():
+        logging.warning("Каталог %s не найден; используем %s", configured, fallback)
+        return fallback
+    return configured
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "30838531").strip()
 
 # Единые параметры SQLite для всех операций: таймаут снижает риск ошибок
@@ -83,7 +95,7 @@ def get_col(row, *names):
     return ""
 
 def load_catalog():
-    path = Path(CATALOG_PATH)
+    path = catalog_file_path()
     if not path.exists():
         logging.warning("Каталог не найден: %s", path.resolve())
         return []
@@ -1119,7 +1131,7 @@ ADMIN_ADD_STATES = {}
 
 
 def save_new_product_to_csv(product):
-    path = Path(CATALOG_PATH)
+    path = catalog_file_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     fields = ["id", "category", "name", "price", "weight", "available", "show", "description", "photo"]
     rows = []
@@ -1159,7 +1171,7 @@ def save_new_product_to_csv(product):
 
 def update_catalog_product(product_id, field, value):
     """Обновляет одно поле товара в CSV, не затрагивая остальные позиции."""
-    path = Path(CATALOG_PATH)
+    path = catalog_file_path()
     if not path.exists():
         raise FileNotFoundError(f"Каталог не найден: {path}")
     rows = []
