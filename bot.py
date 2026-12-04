@@ -1620,7 +1620,24 @@ async def admin_client(message: Message):
         user = con.execute("SELECT username, first_name, total_spent, personal_discount, bonus_balance FROM users WHERE user_id=?", (user_id,)).fetchone()
         orders_count = con.execute("SELECT COUNT(*) FROM orders WHERE user_id=?", (user_id,)).fetchone()[0]
     if not user:
-        await message.answer("Клиент ещё не запускал бота. Попроси его нажать /start.")
+        # Участник мог записаться на мероприятие до появления общей карточки клиента.
+        with db_connect() as con:
+            booking_user = con.execute(
+                "SELECT username, first_name FROM event_bookings WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if booking_user:
+                con.execute(
+                    "INSERT INTO users(user_id, username, first_name) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name",
+                    (user_id, booking_user[0], booking_user[1]),
+                )
+                user = con.execute(
+                    "SELECT username, first_name, total_spent, personal_discount, bonus_balance FROM users WHERE user_id=?",
+                    (user_id,),
+                ).fetchone()
+    if not user:
+        await message.answer("Клиент ещё не запускал бота и не записывался на мероприятия.")
         return
     username, first_name, spent, personal, bonus = user
     info = loyalty_info(user_id)
@@ -1937,6 +1954,12 @@ async def event_book(callback: CallbackQuery):
             await callback.answer("Свободных мест больше нет", show_alert=True); return
         con.execute("INSERT INTO event_bookings(event_id,user_id,username,first_name) VALUES (?,?,?,?)",
                     (event_id,callback.from_user.id,callback.from_user.username,callback.from_user.first_name))
+        # Сохраняем участника также в общей базе клиентов, чтобы работали /client и /message.
+        con.execute(
+            "INSERT INTO users(user_id, username, first_name) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name",
+            (callback.from_user.id, callback.from_user.username, callback.from_user.first_name),
+        )
     await callback.message.answer(f"✅ Ты записан на мероприятие «{escape(event[0])}»! Подробности выше.")
     try:
         first_name = escape(callback.from_user.first_name or "Имя не указано")
