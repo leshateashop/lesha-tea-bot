@@ -62,6 +62,7 @@ MAIN_MENU = ReplyKeyboardMarkup(
         [KeyboardButton(text="🛒 Корзина"), KeyboardButton(text="👤 Профиль")],
         [KeyboardButton(text="❤️ Избранное"), KeyboardButton(text="📦 Мои заказы")],
         [KeyboardButton(text="🎁 Бонусы"), KeyboardButton(text="🏷 Промокод")],
+        [KeyboardButton(text="🍵 Мероприятия")],
         [KeyboardButton(text="💬 Поддержка")],
     ],
     resize_keyboard=True,
@@ -70,7 +71,7 @@ MAIN_MENU = ReplyKeyboardMarkup(
 def norm(value):
     return " ".join(str(value or "").strip().lower().replace("ё", "е").split())
 
-MENU_TEXTS = {norm(x) for x in ["🍃 Выбрать чай", "🔎 Поиск чая", "🛒 Корзина", "👤 Профиль", "❤️ Избранное", "📦 Мои заказы", "🎁 Бонусы", "🏷 Промокод", "💬 Поддержка"]}
+MENU_TEXTS = {norm(x) for x in ["🍃 Выбрать чай", "🔎 Поиск чая", "🛒 Корзина", "👤 Профиль", "❤️ Избранное", "📦 Мои заказы", "🎁 Бонусы", "🏷 Промокод", "🍵 Мероприятия", "💬 Поддержка"]}
 def is_menu_text(message):
     return bool(message and message.text and norm(message.text) in MENU_TEXTS)
 
@@ -225,6 +226,21 @@ def init_db():
         con.execute("""
             CREATE TABLE IF NOT EXISTS search_sessions (
                 user_id INTEGER PRIMARY KEY, query TEXT NOT NULL DEFAULT ''
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+                event_date TEXT NOT NULL, location TEXT NOT NULL, price TEXT NOT NULL DEFAULT 'Бесплатно',
+                capacity INTEGER NOT NULL DEFAULT 0, description TEXT NOT NULL DEFAULT '',
+                active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS event_bookings (
+                event_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+                username TEXT, first_name TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY(event_id, user_id)
             )
         """)
         con.execute("""
@@ -1289,6 +1305,7 @@ async def admin_panel(message: Message):
         return
     builder = InlineKeyboardBuilder()
     builder.button(text="➕ Добавить товар", callback_data="admin:add_product")
+    builder.button(text="🍵 Создать мероприятие", callback_data="admin:create_event")
     builder.button(text="📦 Управление наличием", callback_data="admin:stock")
     builder.button(text="🎟 Промокоды", callback_data="admin:promos")
     builder.button(text="✉️ Рассылка", callback_data="admin:broadcast")
@@ -1306,7 +1323,10 @@ async def admin_panel_action(callback: CallbackQuery):
         await callback.answer("Нет доступа", show_alert=True)
         return
     action = callback.data.split(":", 1)[1]
-    if action == "add_product":
+    if action == "create_event":
+        EVENT_CREATE_STATES[callback.from_user.id] = {"step":"title"}
+        await callback.message.answer("Создание мероприятия.\n1/6. Название:")
+    elif action == "add_product":
         ADMIN_ADD_STATES[callback.from_user.id] = {"step": "name"}
         await callback.message.answer("➕ Добавление товара\n\n1/6. Напиши название товара:")
     elif action == "stock":
@@ -1672,6 +1692,101 @@ async def catalog_command(message: Message):
     # Команда /catalog должна открывать тот же список категорий,
     # что и кнопка «🍃 Выбрать чай».
     await message.answer("Выбери категорию:", reply_markup=category_keyboard())
+
+# Мероприятия и запись участников.
+EVENT_CREATE_STATES = {}
+
+@dp.message(F.text == "🍵 Мероприятия")
+async def events_list(message: Message):
+    with db_connect() as con:
+        rows = con.execute("""SELECT e.id,e.title,e.event_date,e.location,e.price,e.capacity,
+            (SELECT COUNT(*) FROM event_bookings b WHERE b.event_id=e.id)
+            FROM events e WHERE e.active=1 ORDER BY e.id DESC""").fetchall()
+    if not rows:
+        await message.answer("🍵 Пока нет запланированных мероприятий. Следи за новостями!")
+        return
+    builder = InlineKeyboardBuilder()
+    lines = ["🍵 <b>Предстоящие мероприятия</b>"]
+    for eid,title,date,location,price,capacity,count in rows:
+        places = f"{count}/{capacity}" if capacity else str(count)
+        lines.append(f"\n<b>{escape(title)}</b>\n📅 {escape(date)}\n📍 {escape(location)}\n💳 {escape(price)}\n👥 Записано: {places}")
+        builder.button(text=f"Записаться · {title}"[:60], callback_data=f"event:book:{eid}")
+    builder.adjust(1)
+    await message.answer("\n".join(lines), parse_mode="HTML", reply_markup=builder.as_markup())
+
+@dp.callback_query(F.data.startswith("event:book:"))
+async def event_book(callback: CallbackQuery):
+    try:
+        event_id = int(callback.data.rsplit(":",1)[1])
+    except ValueError:
+        await callback.answer("Некорректное мероприятие", show_alert=True); return
+    with db_connect() as con:
+        event = con.execute("SELECT title,capacity,active FROM events WHERE id=?", (event_id,)).fetchone()
+        if not event or not event[2]:
+            await callback.answer("Мероприятие больше недоступно", show_alert=True); return
+        existing = con.execute("SELECT 1 FROM event_bookings WHERE event_id=? AND user_id=?", (event_id,callback.from_user.id)).fetchone()
+        count = con.execute("SELECT COUNT(*) FROM event_bookings WHERE event_id=?", (event_id,)).fetchone()[0]
+        if existing:
+            await callback.answer("Ты уже записан на это мероприятие", show_alert=True); return
+        if event[1] and count >= event[1]:
+            await callback.answer("Свободных мест больше нет", show_alert=True); return
+        con.execute("INSERT INTO event_bookings(event_id,user_id,username,first_name) VALUES (?,?,?,?)",
+                    (event_id,callback.from_user.id,callback.from_user.username,callback.from_user.first_name))
+    await callback.message.answer(f"✅ Ты записан на мероприятие «{escape(event[0])}»! Подробности выше.")
+    try:
+        await callback.bot.send_message(int(ADMIN_CHAT_ID), f"🍵 Новая запись на мероприятие\n{escape(event[0])}\nУчастник: {escape(callback.from_user.full_name or '')}\nID: <code>{callback.from_user.id}</code>", parse_mode="HTML")
+    except Exception:
+        logging.exception("Не удалось уведомить администратора о записи")
+    await callback.answer("Запись подтверждена")
+
+@dp.message(Command("event_add"))
+async def event_add_start(message: Message):
+    if not message.from_user or message.from_user.id != int(ADMIN_CHAT_ID or 0): return
+    EVENT_CREATE_STATES[message.from_user.id] = {"step":"title"}
+    await message.answer("Создание мероприятия.\n1/6. Название:")
+
+@dp.message(lambda m: bool(m.from_user and m.from_user.id in EVENT_CREATE_STATES))
+async def event_add_step(message: Message):
+    if not message.from_user or message.from_user.id != int(ADMIN_CHAT_ID or 0): return
+    state=EVENT_CREATE_STATES[message.from_user.id]
+    value=(message.text or "").strip()
+    if value.lower() in {"отмена","/cancel","сброс"}:
+        EVENT_CREATE_STATES.pop(message.from_user.id,None); await message.answer("Создание мероприятия отменено."); return
+    if not value:
+        await message.answer("Отправь ответ текстом или /cancel для отмены."); return
+    prompts={"title":("date","2/6. Дата и время (например: 15 декабря, 18:00):"),
+             "date":("location","3/6. Место проведения:"),
+             "location":("price","4/6. Стоимость (например: 1500 ₽ или Бесплатно):"),
+             "price":("capacity","5/6. Количество мест (0 — без ограничения):"),
+             "capacity":("description","6/6. Краткое описание:")}
+    step=state["step"]
+    if step=="capacity":
+        try: capacity=int(value)
+        except ValueError: await message.answer("Укажи число мест, 0 — без ограничения."); return
+        if capacity<0: await message.answer("Количество мест не может быть отрицательным."); return
+        state[step]=capacity
+    else: state[step]=value
+    if step in prompts:
+        next_step,prompt=prompts[step]; state["step"]=next_step; await message.answer(prompt); return
+    with db_connect() as con:
+        cur=con.execute("INSERT INTO events(title,event_date,location,price,capacity,description) VALUES (?,?,?,?,?,?)",
+            (state["title"],state["date"],state["location"],state["price"],state["capacity"],state["description"]))
+        event_id=cur.lastrowid
+    EVENT_CREATE_STATES.pop(message.from_user.id,None)
+    await message.answer(f"✅ Мероприятие создано (№{event_id}). Оно появится в разделе «🍵 Мероприятия».\nУчастники: /event_participants {event_id}")
+
+@dp.message(Command("event_participants"))
+async def event_participants(message: Message):
+    if not message.from_user or message.from_user.id != int(ADMIN_CHAT_ID or 0): return
+    parts=(message.text or "").split()
+    if len(parts)!=2 or not parts[1].isdigit(): await message.answer("Использование: /event_participants ID"); return
+    with db_connect() as con:
+        event=con.execute("SELECT title FROM events WHERE id=?",(int(parts[1]),)).fetchone()
+        rows=con.execute("SELECT first_name,username,user_id,created_at FROM event_bookings WHERE event_id=? ORDER BY created_at",(int(parts[1]),)).fetchall()
+    if not event: await message.answer("Мероприятие не найдено."); return
+    if not rows: await message.answer(f"На «{escape(event[0])}» пока никто не записался."); return
+    lines=[f"• {escape(name or 'Без имени')}"+(f" · @{escape(username)}" if username else "")+f" · ID {uid}" for name,username,uid,_ in rows]
+    await message.answer(f"👥 <b>{escape(event[0])}</b>\nУчастников: {len(rows)}\n\n"+"\n".join(lines),parse_mode="HTML")
 
 @dp.message()
 async def fallback(message: Message):
