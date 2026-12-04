@@ -18,7 +18,7 @@ BASE_DIR = Path(__file__).resolve().parent
 # На Railway база должна лежать на подключённом Volume, смонтированном в /data.
 # Переменная DB_PATH может переопределить путь; локальный fallback оставлен для разработки.
 DB_PATH = os.getenv("DB_PATH", "/data/tea_shop.db")
-CATALOG_PATH = os.getenv("CATALOG_PATH", str(BASE_DIR / "catalog.csv"))
+CATALOG_PATH = os.getenv("CATALOG_PATH", "/data/catalog.csv")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "30838531").strip()
 
 # Единые параметры SQLite для всех операций: таймаут снижает риск ошибок
@@ -1157,11 +1157,173 @@ def save_new_product_to_csv(product):
             os.unlink(temp_name)
 
 
+def update_catalog_product(product_id, field, value):
+    """Обновляет одно поле товара в CSV, не затрагивая остальные позиции."""
+    path = Path(CATALOG_PATH)
+    if not path.exists():
+        raise FileNotFoundError(f"Каталог не найден: {path}")
+    rows = []
+    found = False
+    fields = None
+    for encoding in ("utf-8-sig", "cp1251"):
+        try:
+            with path.open("r", encoding=encoding, newline="") as f:
+                sample = f.read(4096)
+                f.seek(0)
+                try:
+                    dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+                except csv.Error:
+                    dialect = csv.excel
+                reader = csv.DictReader(f, dialect=dialect)
+                fields = reader.fieldnames or ["id", "category", "name", "price", "weight", "available", "show", "description", "photo"]
+                rows = list(reader)
+            break
+        except UnicodeDecodeError:
+            continue
+    if fields is None:
+        raise ValueError("Не удалось прочитать каталог")
+    for row in rows:
+        if str(row.get("id", "")) == str(product_id):
+            row[field] = value
+            found = True
+            break
+    if not found:
+        raise ValueError("Товар не найден в каталоге")
+    import tempfile
+    fd, temp_name = tempfile.mkstemp(prefix="catalog_", suffix=".csv", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(temp_name, path)
+    finally:
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+ADMIN_EDIT_STATES = {}
+EDITABLE_PRODUCT_FIELDS = {
+    "name": ("Название", "name"),
+    "price": ("Цена", "price"),
+    "weight": ("Вес / фасовка", "weight"),
+    "description": ("Описание", "description"),
+    "photo": ("Фотография", "photo"),
+}
+
+
+@dp.callback_query(F.data == "admin:edit_product")
+async def admin_edit_product_start(callback: CallbackQuery):
+    if not callback.from_user or callback.from_user.id != int(ADMIN_CHAT_ID or 0):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    products = all_visible_products()
+    if not products:
+        await callback.message.answer("В каталоге пока нет товаров для редактирования.")
+        await callback.answer()
+        return
+    builder = InlineKeyboardBuilder()
+    for index, product in enumerate(products):
+        builder.button(text=product["name"][:60], callback_data=f"edit:pick:{index}")
+    builder.adjust(1)
+    await callback.message.answer("✏️ Выбери товар для редактирования:", reply_markup=builder.as_markup())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("edit:pick:"))
+async def admin_edit_product_pick(callback: CallbackQuery):
+    if not callback.from_user or callback.from_user.id != int(ADMIN_CHAT_ID or 0):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    try:
+        index = int(callback.data.rsplit(":", 1)[1])
+        products = all_visible_products()
+        product = products[index]
+    except (ValueError, IndexError):
+        await callback.answer("Список товаров обновился. Открой редактирование заново.", show_alert=True)
+        return
+    ADMIN_ADD_STATES.pop(callback.from_user.id, None)
+    ADMIN_EDIT_STATES[callback.from_user.id] = {"product_id": str(product["id"])}
+    builder = InlineKeyboardBuilder()
+    for field, (label, _) in EDITABLE_PRODUCT_FIELDS.items():
+        builder.button(text=label, callback_data=f"edit:field:{field}")
+    builder.adjust(1)
+    await callback.message.answer(
+        f"Товар: <b>{escape(product['name'])}</b>\nЦена: {product['price']} ₽\nВес: {escape(product['weight'])}\n\nЧто изменить?",
+        reply_markup=builder.as_markup(), parse_mode="HTML"
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("edit:field:"))
+async def admin_edit_product_field(callback: CallbackQuery):
+    if not callback.from_user or callback.from_user.id != int(ADMIN_CHAT_ID or 0):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    state = ADMIN_EDIT_STATES.get(callback.from_user.id)
+    field = callback.data.rsplit(":", 1)[1]
+    if not state or field not in EDITABLE_PRODUCT_FIELDS:
+        await callback.answer("Сначала выбери товар заново.", show_alert=True)
+        return
+    state["field"] = field
+    prompts = {
+        "name": "Пришли новое название товара:",
+        "price": "Пришли новую цену в рублях (только число):",
+        "weight": "Пришли новый вес / фасовку:",
+        "description": "Пришли новое описание:",
+        "photo": "Пришли новую фотографию товара одним сообщением.",
+    }
+    await callback.message.answer(prompts[field] + "\nДля отмены напиши /cancel.")
+    await callback.answer()
+
+
+@dp.message(lambda m: bool(m.from_user and m.from_user.id in ADMIN_EDIT_STATES))
+async def admin_edit_product_value(message: Message):
+    if not message.from_user or message.from_user.id != int(ADMIN_CHAT_ID or 0):
+        return
+    state = ADMIN_EDIT_STATES.get(message.from_user.id, {})
+    if (message.text or "").strip().casefold() in {"/cancel", "отмена", "сброс"}:
+        ADMIN_EDIT_STATES.pop(message.from_user.id, None)
+        await message.answer("Редактирование отменено.")
+        return
+    field = state.get("field")
+    if not field:
+        await message.answer("Выбери поле для изменения в меню редактирования.")
+        return
+    if field == "photo":
+        if not message.photo:
+            await message.answer("Нужно отправить фотографию одним сообщением.")
+            return
+        value = message.photo[-1].file_id
+    else:
+        value = (message.text or "").strip()
+        if not value:
+            await message.answer("Пришли новое значение текстом.")
+            return
+        if field == "price":
+            try:
+                value = int(float(value.replace(" ", "").replace(",", ".")))
+                if value <= 0:
+                    raise ValueError
+            except ValueError:
+                await message.answer("Цена должна быть положительным числом, например 1250.")
+                return
+    try:
+        update_catalog_product(state["product_id"], field, value)
+    except Exception as exc:
+        logging.exception("Не удалось обновить товар")
+        await message.answer(f"Не удалось сохранить изменение: {escape(str(exc))}")
+        return
+    ADMIN_EDIT_STATES.pop(message.from_user.id, None)
+    await message.answer("✅ Изменение сохранено в каталоге. Чтобы изменить ещё одно поле, снова открой /admin → Редактировать товар.")
+
+
 @dp.callback_query(F.data == "admin:add_product")
 async def admin_add_product_start(callback: CallbackQuery):
     if not callback.from_user or callback.from_user.id != int(ADMIN_CHAT_ID or 0):
         await callback.answer("Нет доступа", show_alert=True)
         return
+    ADMIN_EDIT_STATES.pop(callback.from_user.id, None)
     ADMIN_ADD_STATES[callback.from_user.id] = {"step": "name"}
     await callback.message.answer("➕ Добавление товара\n\n1/6. Напиши название товара:")
     await callback.answer()
@@ -1182,6 +1344,7 @@ async def admin_add_product_step(message: Message):
         if cancel_text == "/admin":
             builder = InlineKeyboardBuilder()
             builder.button(text="➕ Добавить товар", callback_data="admin:add_product")
+            builder.button(text="✏️ Редактировать товар", callback_data="admin:edit_product")
             builder.button(text="📦 Управление наличием", callback_data="admin:stock")
             builder.button(text="🎟 Промокоды", callback_data="admin:promos")
             builder.button(text="ℹ️ Все команды", callback_data="admin:help")
@@ -1305,6 +1468,7 @@ async def admin_panel(message: Message):
         return
     builder = InlineKeyboardBuilder()
     builder.button(text="➕ Добавить товар", callback_data="admin:add_product")
+    builder.button(text="✏️ Редактировать товар", callback_data="admin:edit_product")
     builder.button(text="🍵 Создать мероприятие", callback_data="admin:create_event")
     builder.button(text="📦 Управление наличием", callback_data="admin:stock")
     builder.button(text="🎟 Промокоды", callback_data="admin:promos")
@@ -1327,6 +1491,7 @@ async def admin_panel_action(callback: CallbackQuery):
         EVENT_CREATE_STATES[callback.from_user.id] = {"step":"title"}
         await callback.message.answer("Создание мероприятия.\n1/6. Название:")
     elif action == "add_product":
+        ADMIN_EDIT_STATES.pop(callback.from_user.id, None)
         ADMIN_ADD_STATES[callback.from_user.id] = {"step": "name"}
         await callback.message.answer("➕ Добавление товара\n\n1/6. Напиши название товара:")
     elif action == "stock":
