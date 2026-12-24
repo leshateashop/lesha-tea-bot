@@ -1,5 +1,8 @@
 import asyncio
 import csv
+
+# Каталог может содержать длинные поля; стандартный лимит csv (131072) слишком мал.
+csv.field_size_limit(10_000_000)
 import logging
 import json
 import os
@@ -10,7 +13,7 @@ from html import escape
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, FSInputFile, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, ReplyKeyboardMarkup, KeyboardButton, FSInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -347,10 +350,6 @@ def product_keyboard(product):
     else:
         builder.button(text="Нет в наличии", callback_data="unavailable")
     builder.button(text="❤️ В избранное", callback_data=f"fav:add:{product['id']}")
-    # Администратор видит кнопку редактирования прямо в карточке товара.
-    if ADMIN_CHAT_ID and str(ADMIN_CHAT_ID).isdigit():
-        # Проверка пользователя выполняется повторно в callback-обработчике.
-        builder.button(text="✏️ Редактировать товар", callback_data=f"adminproduct:edit:{product['id']}")
     builder.button(text="⬅️ К категориям", callback_data="categories")
     builder.adjust(1)
     return builder.as_markup()
@@ -1218,46 +1217,6 @@ def update_catalog_product(product_id, field, value):
             os.unlink(temp_name)
 
 
-
-def all_catalog_products():
-    """Все позиции каталога для админского редактирования, включая скрытые и без цены."""
-    path = catalog_file_path()
-    if not path.exists():
-        return []
-    for encoding in ("utf-8-sig", "cp1251"):
-        try:
-            with path.open("r", encoding=encoding, newline="") as f:
-                sample = f.read(4096)
-                f.seek(0)
-                try:
-                    dialect = csv.Sniffer().sniff(sample, delimiters=",;\\t")
-                except csv.Error:
-                    dialect = csv.excel
-                reader = csv.DictReader(f, dialect=dialect)
-                products = []
-                for index, row in enumerate(reader, start=1):
-                    name = get_col(row, "name", "Название", "Наименование")
-                    if not name:
-                        continue
-                    price_raw = get_col(row, "price", "Цена ₽", "Цена", "Стоимость")
-                    try:
-                        price = int(float(price_raw.replace("₽", "").replace(" ", "").replace(",", ".")))
-                    except (ValueError, AttributeError):
-                        price = 0
-                    products.append({
-                        "id": get_col(row, "id", "ID", "Артикул") or str(index),
-                        "name": name,
-                        "price": price,
-                        "weight": get_col(row, "weight", "Вес", "Фасовка"),
-                    })
-                return products
-        except UnicodeDecodeError:
-            continue
-        except Exception:
-            logging.exception("Не удалось прочитать все товары для редактирования")
-            return []
-    return []
-
 ADMIN_EDIT_STATES = {}
 EDITABLE_PRODUCT_FIELDS = {
     "name": ("Название", "name"),
@@ -1268,55 +1227,21 @@ EDITABLE_PRODUCT_FIELDS = {
 }
 
 
-EDIT_PRODUCTS_PER_PAGE = 20
-
-
-async def send_edit_products_page(message, page=0):
-    products = all_catalog_products()
-    if not products:
-        await message.answer("В каталоге пока нет товаров для редактирования.")
-        return
-    total_pages = (len(products) + EDIT_PRODUCTS_PER_PAGE - 1) // EDIT_PRODUCTS_PER_PAGE
-    page = max(0, min(int(page), total_pages - 1))
-    start = page * EDIT_PRODUCTS_PER_PAGE
-    builder = InlineKeyboardBuilder()
-    for index in range(start, min(start + EDIT_PRODUCTS_PER_PAGE, len(products))):
-        product = products[index]
-        builder.button(text=product["name"][:60], callback_data=f"edit:pick:{index}")
-    nav = []
-    if page > 0:
-        nav.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"edit:page:{page-1}"))
-    if page + 1 < total_pages:
-        nav.append(InlineKeyboardButton(text="Вперёд ➡️", callback_data=f"edit:page:{page+1}"))
-    builder.adjust(1)
-    if nav:
-        builder.row(*nav)
-    await message.answer(
-        f"✏️ Выбери товар для редактирования (страница {page+1}/{total_pages}, всего {len(products)}):",
-        reply_markup=builder.as_markup()
-    )
-
-
 @dp.callback_query(F.data == "admin:edit_product")
 async def admin_edit_product_start(callback: CallbackQuery):
     if not callback.from_user or callback.from_user.id != int(ADMIN_CHAT_ID or 0):
         await callback.answer("Нет доступа", show_alert=True)
         return
-    await send_edit_products_page(callback.message, 0)
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("edit:page:"))
-async def admin_edit_product_page(callback: CallbackQuery):
-    if not callback.from_user or callback.from_user.id != int(ADMIN_CHAT_ID or 0):
-        await callback.answer("Нет доступа", show_alert=True)
+    products = all_visible_products()
+    if not products:
+        await callback.message.answer("В каталоге пока нет товаров для редактирования.")
+        await callback.answer()
         return
-    try:
-        page = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
-        await callback.answer("Некорректная страница", show_alert=True)
-        return
-    await send_edit_products_page(callback.message, page)
+    builder = InlineKeyboardBuilder()
+    for index, product in enumerate(products):
+        builder.button(text=product["name"][:60], callback_data=f"edit:pick:{index}")
+    builder.adjust(1)
+    await callback.message.answer("✏️ Выбери товар для редактирования:", reply_markup=builder.as_markup())
     await callback.answer()
 
 
@@ -1327,7 +1252,7 @@ async def admin_edit_product_pick(callback: CallbackQuery):
         return
     try:
         index = int(callback.data.rsplit(":", 1)[1])
-        products = all_catalog_products()
+        products = all_visible_products()
         product = products[index]
     except (ValueError, IndexError):
         await callback.answer("Список товаров обновился. Открой редактирование заново.", show_alert=True)
@@ -1340,29 +1265,6 @@ async def admin_edit_product_pick(callback: CallbackQuery):
     builder.adjust(1)
     await callback.message.answer(
         f"Товар: <b>{escape(product['name'])}</b>\nЦена: {product['price']} ₽\nВес: {escape(product['weight'])}\n\nЧто изменить?",
-        reply_markup=builder.as_markup(), parse_mode="HTML"
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("adminproduct:edit:"))
-async def admin_edit_from_product_card(callback: CallbackQuery):
-    if not callback.from_user or callback.from_user.id != int(ADMIN_CHAT_ID or 0):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    product_id = callback.data.rsplit(":", 1)[1]
-    product = next((p for p in all_catalog_products() if str(p["id"]) == product_id), None)
-    if not product:
-        await callback.answer("Товар не найден в каталоге.", show_alert=True)
-        return
-    ADMIN_ADD_STATES.pop(callback.from_user.id, None)
-    ADMIN_EDIT_STATES[callback.from_user.id] = {"product_id": product_id}
-    builder = InlineKeyboardBuilder()
-    for field, (label, _) in EDITABLE_PRODUCT_FIELDS.items():
-        builder.button(text=label, callback_data=f"edit:field:{field}")
-    builder.adjust(1)
-    await callback.message.answer(
-        f"✏️ Редактирование товара: <b>{escape(product['name'])}</b>\\nЧто изменить?",
         reply_markup=builder.as_markup(), parse_mode="HTML"
     )
     await callback.answer()
@@ -1721,24 +1623,7 @@ async def admin_client(message: Message):
         user = con.execute("SELECT username, first_name, total_spent, personal_discount, bonus_balance FROM users WHERE user_id=?", (user_id,)).fetchone()
         orders_count = con.execute("SELECT COUNT(*) FROM orders WHERE user_id=?", (user_id,)).fetchone()[0]
     if not user:
-        # Участник мог записаться на мероприятие до появления общей карточки клиента.
-        with db_connect() as con:
-            booking_user = con.execute(
-                "SELECT username, first_name FROM event_bookings WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
-                (user_id,),
-            ).fetchone()
-            if booking_user:
-                con.execute(
-                    "INSERT INTO users(user_id, username, first_name) VALUES (?, ?, ?) "
-                    "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name",
-                    (user_id, booking_user[0], booking_user[1]),
-                )
-                user = con.execute(
-                    "SELECT username, first_name, total_spent, personal_discount, bonus_balance FROM users WHERE user_id=?",
-                    (user_id,),
-                ).fetchone()
-    if not user:
-        await message.answer("Клиент ещё не запускал бота и не записывался на мероприятия.")
+        await message.answer("Клиент ещё не запускал бота. Попроси его нажать /start.")
         return
     username, first_name, spent, personal, bonus = user
     info = loyalty_info(user_id)
@@ -2055,12 +1940,6 @@ async def event_book(callback: CallbackQuery):
             await callback.answer("Свободных мест больше нет", show_alert=True); return
         con.execute("INSERT INTO event_bookings(event_id,user_id,username,first_name) VALUES (?,?,?,?)",
                     (event_id,callback.from_user.id,callback.from_user.username,callback.from_user.first_name))
-        # Сохраняем участника также в общей базе клиентов, чтобы работали /client и /message.
-        con.execute(
-            "INSERT INTO users(user_id, username, first_name) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name",
-            (callback.from_user.id, callback.from_user.username, callback.from_user.first_name),
-        )
     await callback.message.answer(f"✅ Ты записан на мероприятие «{escape(event[0])}»! Подробности выше.")
     try:
         first_name = escape(callback.from_user.first_name or "Имя не указано")
