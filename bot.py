@@ -1489,6 +1489,7 @@ async def admin_panel(message: Message):
     builder.button(text="🎟 Промокоды", callback_data="admin:promos")
     builder.button(text="✉️ Рассылка", callback_data="admin:broadcast")
     builder.button(text="👥 Подписчики рассылки", callback_data="admin:subscribers")
+    builder.button(text="📥 Выгрузить каталог", callback_data="admin:export_catalog")
     builder.button(text="ℹ️ Все команды", callback_data="admin:help")
     builder.adjust(1)
     await message.answer(
@@ -1502,7 +1503,20 @@ async def admin_panel_action(callback: CallbackQuery):
         await callback.answer("Нет доступа", show_alert=True)
         return
     action = callback.data.split(":", 1)[1]
-    if action == "create_event":
+    if action == "export_catalog":
+        path = catalog_file_path()
+        if not path.is_file():
+            await callback.message.answer("❌ Файл каталога не найден. Ничего не изменено.")
+        else:
+            import time
+            filename = f"catalog_backup_{time.strftime('%Y%m%d_%H%M%S')}.csv"
+            document = FSInputFile(str(path), filename=filename)
+            await callback.message.answer_document(
+                document,
+                caption=("📦 Резервная копия каталога. "
+                         "Внутри сохранены поля товаров, включая Telegram file_id фотографий.")
+            )
+    elif action == "create_event":
         EVENT_CREATE_STATES[callback.from_user.id] = {"step":"title"}
         await callback.message.answer("Создание мероприятия.\n1/6. Название:")
     elif action == "add_product":
